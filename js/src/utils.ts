@@ -66,56 +66,76 @@ export function padArray(buf: UintArray, size: number): UintArray {
 }
 
 /**
- * Converts a Uint8Array to an array of bits.
- * BE order.
+ * Converts a Uint8Array (or byte array) to an array of bits in BE bit order.
+ * Pre-allocates the output array and unrolls bit extraction per byte.
  */
 export function uint8ArrayToBits(buff: Uint8Array | number[]) {
-	const res: number[] = []
-	for(const element of buff) {
-		for(let j = 0; j < 8; j++) {
-			if((element >> 7 - j) & 1) {
-				res.push(1)
-			} else {
-				res.push(0)
-			}
-		}
+	const len = buff.length
+	const res = new Array<number>(len * 8)
+	for(let i = 0, o = 0; i < len; i++, o += 8) {
+		const b = buff[i]
+		res[o] = (b >>> 7) & 1
+		res[o + 1] = (b >>> 6) & 1
+		res[o + 2] = (b >>> 5) & 1
+		res[o + 3] = (b >>> 4) & 1
+		res[o + 4] = (b >>> 3) & 1
+		res[o + 5] = (b >>> 2) & 1
+		res[o + 6] = (b >>> 1) & 1
+		res[o + 7] = b & 1
 	}
 
 	return res
 }
 
 /**
- * Converts an array of bits to a Uint8Array.
- * Expecting BE order.
- * @param bits
- * @returns
+ * Converts an array of bits (BE bit order) to a Uint8Array
+ * using direct bitwise assembly without intermediate array slicing.
  */
 export function bitsToUint8Array(bits: number[]) {
-	const arr = new Uint8Array(bits.length / 8)
-	for(let i = 0;i < bits.length;i += 8) {
-		arr[i / 8] = bitsToNum(bits.slice(i, i + 8))
+	const len = bits.length >>> 3
+	const arr = new Uint8Array(len)
+	for(let i = 0, o = 0; o < len; i += 8, o++) {
+		arr[o] = (bits[i] << 7)
+			| (bits[i + 1] << 6)
+			| (bits[i + 2] << 5)
+			| (bits[i + 3] << 4)
+			| (bits[i + 4] << 3)
+			| (bits[i + 5] << 2)
+			| (bits[i + 6] << 1)
+			| bits[i + 7]
 	}
 
 	return arr
 }
 
 /**
- * Converts a Uint32Array to an array of bits.
- * LE order.
+ * Converts a Uint32Array (or number array) to an array of 32-bit arrays.
+ * Each word is expanded MSB-first via bitwise shifts.
  */
 export function uintArrayToBits(uintArray: UintArray | number[]) {
-	const bits: number[][] = []
-	for(const uint of uintArray) {
-		bits.push(numToBitsNumerical(uint))
+	const len = uintArray.length
+	const bits = new Array<number[]>(len)
+	for(let i = 0; i < len; i++) {
+		bits[i] = numToBitsNumerical(uintArray[i])
 	}
 
 	return bits
 }
 
+/**
+ * Converts a flat array of bits into a Uint32Array (32 bits per word, MSB-first)
+ * using bitwise accumulation without intermediate slice allocations.
+ */
 export function bitsToUintArray(bits: number[]) {
-	const uintArray = new Uint32Array(bits.length / BITS_PER_WORD)
-	for(let i = 0;i < bits.length;i += BITS_PER_WORD) {
-		uintArray[i / BITS_PER_WORD] = bitsToNum(bits.slice(i, i + BITS_PER_WORD))
+	const wordCount = Math.floor(bits.length / BITS_PER_WORD)
+	const uintArray = new Uint32Array(wordCount)
+	for(let i = 0, o = 0; o < wordCount; i += BITS_PER_WORD, o++) {
+		let word = 0
+		for(let j = 0; j < BITS_PER_WORD; j++) {
+			word = (word << 1) | bits[i + j]
+		}
+
+		uintArray[o] = word >>> 0
 	}
 
 	return uintArray
@@ -143,10 +163,7 @@ function serialiseNumberToBits(
 	algorithm: EncryptionAlgorithm,
 	num: number
 ) {
-	const { uint8ArrayToBits, isLittleEndian } = CONFIG[algorithm]
-	const counterArr = new Uint8Array(4)
-	const counterView = new DataView(counterArr.buffer)
-	counterView.setUint32(0, num, isLittleEndian)
+	const { uint8ArrayToBits } = CONFIG[algorithm]
 	return uint8ArrayToBits(serialiseNumberTo4Bytes(algorithm, num))
 		.flat()
 }
@@ -162,24 +179,49 @@ export function serialiseNumberTo4Bytes(
 	return counterArr
 }
 
+/**
+ * Expands a non-negative integer into `bitCount` bits (MSB-first).
+ * Uses unsigned 32-bit bitwise shifts for `bitCount <= 32`.
+ */
 function numToBitsNumerical(num: number, bitCount = BITS_PER_WORD) {
-	const bits: number[] = []
-	for(let i = 2 ** (bitCount - 1);i >= 1;i /= 2) {
-		const bit = num >= i ? 1 : 0
-		bits.push(bit)
-		num -= bit * i
+	const bits = new Array<number>(bitCount)
+	if(bitCount <= 32) {
+		const u = num >>> 0
+		for(let j = 0; j < bitCount; j++) {
+			bits[j] = (u >>> (bitCount - 1 - j)) & 1
+		}
+
+		return bits
+	}
+
+	let rem = num
+	for(let j = 0, i = 2 ** (bitCount - 1); j < bitCount; j++, i /= 2) {
+		const bit = rem >= i ? 1 : 0
+		bits[j] = bit
+		rem -= bit * i
 	}
 
 	return bits
 }
 
-function bitsToNum(bits: number[]) {
-	let num = 0
+/**
+ * Converts an MSB-first bit array into an unsigned integer.
+ * Uses bitwise shift-and-or for up to 32 bits.
+ */
+export function bitsToNum(bits: number[]) {
+	const len = bits.length
+	if(len <= 32) {
+		let num = 0
+		for(let i = 0; i < len; i++) {
+			num = (num << 1) | bits[i]
+		}
 
-	let exp = 2 ** (bits.length - 1)
-	for(const bit of bits) {
-		num += bit * exp
-		exp /= 2
+		return num >>> 0
+	}
+
+	let num = 0
+	for(let i = 0; i < len; i++) {
+		num = num * 2 + bits[i]
 	}
 
 	return num
